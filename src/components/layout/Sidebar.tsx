@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from 'react';
-import { LayoutDashboard, Users, Settings, LogOut, Sparkles, Navigation, CheckSquare, Target, Truck, BarChart3, ShieldCheck, Star } from 'lucide-react';
+import { LayoutDashboard, Users, Settings, LogOut, Navigation, CheckSquare, Target, Truck, BarChart3, ShieldCheck, Star, CreditCard } from 'lucide-react';
 import { Avatar } from '../ui/Avatar';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
@@ -49,6 +49,7 @@ export const Sidebar: React.FC = () => {
     { id: '/vehicles', label: 'Veículos & Consumo', icon: <Truck className="w-5 h-5" /> },
     { id: '/users', label: 'Controle de Usuários', icon: <Users className="w-5 h-5" /> },
     { id: '/reports', label: 'Relatórios & Export', icon: <BarChart3 className="w-5 h-5" /> },
+    { id: '/subscription', label: 'Assinatura & Planos', icon: <CreditCard className="w-5 h-5" /> },
     { id: '/settings', label: 'Configurações', icon: <Settings className="w-5 h-5" /> },
   ];
 

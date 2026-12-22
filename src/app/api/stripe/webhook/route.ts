@@ -1,14 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
-import Stripe from 'stripe';
+import type Stripe from 'stripe';
 import { prisma } from '@/lib/prisma';
-
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY!, {
-  apiVersion: '2026-06-24.dahlia',
-});
-
-const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET!;
+import { getStripe, mapStripeSubscriptionStatus, getSubscriptionPeriodEnd } from '@/lib/stripe';
 
 export async function POST(req: NextRequest) {
+  const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+  if (!webhookSecret) {
+    console.error('[Stripe] STRIPE_WEBHOOK_SECRET is not configured.');
+    return NextResponse.json({ error: 'Webhook secret not configured' }, { status: 500 });
+  }
+
   const body = await req.text();
   const signature = req.headers.get('stripe-signature');
 
@@ -16,11 +17,13 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Missing signature' }, { status: 400 });
   }
 
+  const stripe = getStripe();
   let event: Stripe.Event;
   try {
     event = stripe.webhooks.constructEvent(body, signature, webhookSecret);
-  } catch (err: any) {
-    console.error('Stripe webhook signature verification failed:', err.message);
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Invalid signature';
+    console.error('Stripe webhook signature verification failed:', message);
     return NextResponse.json({ error: 'Invalid signature' }, { status: 400 });
   }
 
@@ -31,19 +34,36 @@ export async function POST(req: NextRequest) {
         const tenantId = session.metadata?.tenantId;
         if (!tenantId) break;
 
+        const customerId =
+          typeof session.customer === 'string' ? session.customer : session.customer?.id ?? null;
+        const subscriptionId =
+          typeof session.subscription === 'string'
+            ? session.subscription
+            : session.subscription?.id ?? null;
+
+        let nextStatus = 'ACTIVE';
+        let periodEnd: Date | null = null;
+
+        if (subscriptionId) {
+          const subscription = await stripe.subscriptions.retrieve(subscriptionId);
+          nextStatus = mapStripeSubscriptionStatus(subscription.status);
+          periodEnd = getSubscriptionPeriodEnd(subscription);
+        }
+
         await prisma.tenant.update({
           where: { id: tenantId },
           data: {
-            subscriptionId: session.subscription as string,
-            subscriptionStatus: 'TRIALING',
+            ...(customerId ? { stripeCustomerId: customerId } : {}),
+            ...(subscriptionId ? { subscriptionId } : {}),
+            subscriptionStatus: nextStatus,
+            ...(periodEnd ? { subscriptionEnd: periodEnd } : {}),
           },
         });
-        console.log(`[Stripe] Checkout completed for tenant: ${tenantId}`);
+        console.log(`[Stripe] Checkout completed for tenant: ${tenantId} → ${nextStatus}`);
         break;
       }
 
       case 'customer.subscription.trial_will_end': {
-        // Send notification email (future enhancement)
         const subscription = event.data.object as Stripe.Subscription;
         const tenantId = subscription.metadata?.tenantId;
         console.log(`[Stripe] Trial ending soon for tenant: ${tenantId}`);
@@ -55,27 +75,15 @@ export async function POST(req: NextRequest) {
         const tenantId = subscription.metadata?.tenantId;
         if (!tenantId) break;
 
-        const statusMap: Record<string, string> = {
-          active: 'ACTIVE',
-          trialing: 'TRIALING',
-          past_due: 'PAST_DUE',
-          canceled: 'CANCELED',
-          unpaid: 'PAST_DUE',
-          paused: 'INACTIVE',
-        };
-
-        const status = statusMap[subscription.status] || 'INACTIVE';
-        // current_period_end varies by Stripe SDK version — use safe access
-        const periodEndTimestamp =
-          (subscription.items?.data?.[0] as any)?.current_period?.end ??
-          (subscription as any).current_period_end;
-        const periodEnd = periodEndTimestamp ? new Date(periodEndTimestamp * 1000) : null;
+        const status = mapStripeSubscriptionStatus(subscription.status);
+        const periodEnd = getSubscriptionPeriodEnd(subscription);
 
         await prisma.tenant.update({
           where: { id: tenantId },
           data: {
+            subscriptionId: subscription.id,
             subscriptionStatus: status,
-            ...(periodEnd && { subscriptionEnd: periodEnd }),
+            ...(periodEnd ? { subscriptionEnd: periodEnd } : {}),
           },
         });
         console.log(`[Stripe] Subscription updated: ${tenantId} → ${status}`);
@@ -100,27 +108,24 @@ export async function POST(req: NextRequest) {
 
       case 'invoice.payment_succeeded': {
         const invoice = event.data.object as Stripe.Invoice;
-        // New Stripe API: subscription ref is nested
         const subRef =
-          (invoice as any).parent?.subscription_details?.subscription ??
-          (invoice as any).subscription;
+          (invoice as unknown as { parent?: { subscription_details?: { subscription?: string } } }).parent
+            ?.subscription_details?.subscription ??
+          (invoice as unknown as { subscription?: string }).subscription;
         if (!subRef) break;
 
-        const subscription = await stripe.subscriptions.retrieve(subRef as string);
+        const subscription = await stripe.subscriptions.retrieve(subRef);
         const tenantId = subscription.metadata?.tenantId;
         if (!tenantId) break;
 
-        // current_period_end varies by Stripe SDK version — use safe access
-        const periodEndTimestamp =
-          (subscription.items?.data?.[0] as any)?.current_period?.end ??
-          (subscription as any).current_period_end;
-        const periodEnd = periodEndTimestamp ? new Date(periodEndTimestamp * 1000) : null;
+        const periodEnd = getSubscriptionPeriodEnd(subscription);
 
         await prisma.tenant.update({
           where: { id: tenantId },
           data: {
+            subscriptionId: subscription.id,
             subscriptionStatus: 'ACTIVE',
-            ...(periodEnd && { subscriptionEnd: periodEnd }),
+            ...(periodEnd ? { subscriptionEnd: periodEnd } : {}),
           },
         });
         console.log(`[Stripe] Payment succeeded for tenant: ${tenantId}`);
@@ -130,11 +135,12 @@ export async function POST(req: NextRequest) {
       case 'invoice.payment_failed': {
         const invoice = event.data.object as Stripe.Invoice;
         const subRef =
-          (invoice as any).parent?.subscription_details?.subscription ??
-          (invoice as any).subscription;
+          (invoice as unknown as { parent?: { subscription_details?: { subscription?: string } } }).parent
+            ?.subscription_details?.subscription ??
+          (invoice as unknown as { subscription?: string }).subscription;
         if (!subRef) break;
 
-        const subscription = await stripe.subscriptions.retrieve(subRef as string);
+        const subscription = await stripe.subscriptions.retrieve(subRef);
         const tenantId = subscription.metadata?.tenantId;
         if (!tenantId) break;
 

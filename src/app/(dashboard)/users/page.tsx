@@ -386,7 +386,7 @@ export default function UsersPage() {
             </div>
             {isAtLimit && (
               <a
-                href="mailto:contato@routeguardian.com?subject=Upgrade%20de%20Plano"
+                href="/subscription"
                 className="flex items-center gap-1.5 text-xs font-semibold text-amber-400 hover:text-amber-300 transition-colors whitespace-nowrap"
               >
                 Fazer upgrade

@@ -21,7 +21,7 @@ const nextConfig: NextConfig = {
   webpack: (config) => {
     config.watchOptions = {
       ...config.watchOptions,
-      ignored: ['**/node_modules/**', 'C:/Users/**', 'C:\\Users\\**'],
+      ignored: ['**/node_modules/**', 'C:/Users/**'],
     };
     return config;
   },

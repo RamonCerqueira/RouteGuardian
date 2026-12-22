@@ -27,6 +27,11 @@ export async function GET(req: NextRequest) {
         cep: true,
         latitude: true,
         longitude: true,
+        subscriptionStatus: true,
+        subscriptionEnd: true,
+        trialEndsAt: true,
+        stripeCustomerId: true,
+        subscriptionId: true,
       },
     });
 
@@ -58,6 +63,11 @@ export async function GET(req: NextRequest) {
               cep: true,
               latitude: true,
               longitude: true,
+              subscriptionStatus: true,
+              subscriptionEnd: true,
+              trialEndsAt: true,
+              stripeCustomerId: true,
+              subscriptionId: true,
             },
           });
         }

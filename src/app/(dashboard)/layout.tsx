@@ -1,6 +1,7 @@
 import React from 'react';
 import { Sidebar } from '@/components/layout/Sidebar';
 import { Header } from '@/components/layout/Header';
+import { LumiCopilot } from '@/components/ai/LumiCopilot';
 
 export default function DashboardLayout({
   children,
@@ -24,6 +25,9 @@ export default function DashboardLayout({
           Delivery Guardian AI • Sistema de Auditoria Inteligente de Entregas 🚀
         </footer>
       </div>
+
+      {/* Copiloto IA Local (Lumi 4B) */}
+      <LumiCopilot />
     </div>
   );
 }

@@ -1,13 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
-import Stripe from 'stripe';
 import { prisma } from '@/lib/prisma';
 import { verifyAccessToken } from '@/lib/jwt';
-import { getPlanByUserCount } from '@/lib/plans';
-
-const stripeKey = process.env.STRIPE_SECRET_KEY || 'sk_test_placeholder';
-const stripe = new Stripe(stripeKey, {
-  apiVersion: '2026-06-24.dahlia',
-});
+import { getPlanByUserCount, PLANS, type Plan } from '@/lib/plans';
+import { getStripe, getAppBaseUrl } from '@/lib/stripe';
 
 function getAuthenticatedUser(req: NextRequest) {
   const token = req.cookies.get('accessToken')?.value;
@@ -22,19 +17,55 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ success: false, message: 'Não autorizado.' }, { status: 401 });
     }
 
+    if (auth.role === 'DRIVER') {
+      return NextResponse.json(
+        { success: false, message: 'Apenas administradores podem gerenciar a assinatura.' },
+        { status: 403 }
+      );
+    }
+
     const tenant = await prisma.tenant.findUnique({ where: { id: auth.tenantId } });
     if (!tenant) {
       return NextResponse.json({ success: false, message: 'Empresa não encontrada.' }, { status: 404 });
     }
 
-    // Count active users to determine the correct plan
+    // Optional requested planId (allows proactive upgrades from Starter -> Business -> Enterprise)
+    let requestedPlanId: string | undefined;
+    try {
+      const body = await req.json();
+      if (body && typeof body.planId === 'string') {
+        requestedPlanId = body.planId;
+      }
+    } catch {
+      // Empty body is valid — auto-select based on active user count
+    }
+
+    // Count active users to validate/select the right plan
     const activeUserCount = await prisma.user.count({
       where: { tenantId: tenant.id, status: 'ACTIVE' },
     });
 
-    const plan = getPlanByUserCount(activeUserCount);
+    const minRequiredPlan = getPlanByUserCount(activeUserCount);
+    let plan: Plan = minRequiredPlan;
 
-    // 50+ users → no fixed price, must contact sales
+    if (requestedPlanId) {
+      const found = PLANS.find((p) => p.id === requestedPlanId);
+      if (!found) {
+        return NextResponse.json({ success: false, message: 'Plano inválido.' }, { status: 400 });
+      }
+      if (found.maxUsers !== null && activeUserCount > found.maxUsers) {
+        return NextResponse.json(
+          {
+            success: false,
+            message: `Sua empresa tem ${activeUserCount} usuários ativos. O plano ${found.name} suporta até ${found.maxUsers}.`,
+          },
+          { status: 400 }
+        );
+      }
+      plan = found;
+    }
+
+    // 50+ users or contact plan -> no fixed price, must contact sales
     if (plan.priceCents === null) {
       return NextResponse.json(
         {
@@ -46,7 +77,8 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    const baseUrl = process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000';
+    const stripe = getStripe();
+    const baseUrl = getAppBaseUrl(req.headers.get('origin'));
 
     // Create or retrieve Stripe customer
     let customerId = tenant.stripeCustomerId;
@@ -63,12 +95,27 @@ export async function POST(req: NextRequest) {
       });
     }
 
-    // Create Stripe Checkout Session with the plan matching the tenant's user count
+    // Compute remaining free trial days (do NOT grant another 7-day trial if expired or already subscribed once)
+    let trialPeriodDays: number | undefined;
+    if (!tenant.subscriptionId) {
+      if (!tenant.trialEndsAt) {
+        trialPeriodDays = 7;
+      } else {
+        const msRemaining = tenant.trialEndsAt.getTime() - Date.now();
+        const daysRemaining = Math.floor(msRemaining / (1000 * 60 * 60 * 24));
+        if (daysRemaining >= 1) {
+          trialPeriodDays = Math.min(daysRemaining, 7);
+        }
+      }
+    }
+
+    // Create Stripe Checkout Session
     const session = await stripe.checkout.sessions.create({
       customer: customerId,
       mode: 'subscription',
       payment_method_types: ['card'],
       locale: 'pt-BR',
+      allow_promotion_codes: true,
       line_items: [
         {
           price_data: {
@@ -85,17 +132,31 @@ export async function POST(req: NextRequest) {
         },
       ],
       subscription_data: {
-        metadata: { tenantId: tenant.id },
-        trial_period_days: 7, // 7 dias grátis
+        metadata: { tenantId: tenant.id, planId: plan.id },
+        ...(trialPeriodDays ? { trial_period_days: trialPeriodDays } : {}),
       },
-      success_url: `${baseUrl}/dashboard?payment=success`,
+      success_url: `${baseUrl}/subscription?payment=success&session_id={CHECKOUT_SESSION_ID}`,
       cancel_url: `${baseUrl}/subscription?payment=cancelled`,
-      metadata: { tenantId: tenant.id },
+      metadata: { tenantId: tenant.id, planId: plan.id },
     });
 
-    return NextResponse.json({ success: true, url: session.url, plan: plan.id });
-  } catch (error) {
+    return NextResponse.json({
+      success: true,
+      url: session.url,
+      plan: plan.id,
+      trialPeriodDays: trialPeriodDays ?? 0,
+    });
+  } catch (error: unknown) {
     console.error('Stripe checkout error:', error);
-    return NextResponse.json({ success: false, message: 'Erro ao criar sessão de pagamento.' }, { status: 500 });
+    const message = error instanceof Error ? error.message : 'Erro ao criar sessão de pagamento.';
+    return NextResponse.json(
+      {
+        success: false,
+        message: message.includes('STRIPE_SECRET_KEY')
+          ? 'Pagamento temporariamente indisponível (chave do Stripe não configurada).'
+          : 'Erro ao criar sessão de pagamento. Tente novamente.',
+      },
+      { status: 500 }
+    );
   }
 }
